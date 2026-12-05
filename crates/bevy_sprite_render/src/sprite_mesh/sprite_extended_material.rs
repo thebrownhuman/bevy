@@ -1,7 +1,7 @@
 use bevy_app::{App, Plugin, PostUpdate};
 use bevy_asset::{
-    asset_changed::AssetChanged, AsAssetId, Asset, AssetApp, AssetEventSystems, AssetId, Assets,
-    Handle,
+    asset_changed::AssetChanged, AsAssetId, Asset, AssetApp, AssetEvent, AssetEventSystems,
+    AssetId, Assets, Handle,
 };
 use bevy_derive::{Deref, DerefMut};
 use bevy_ecs::{
@@ -11,7 +11,7 @@ use bevy_ecs::{
     system::{lifetimeless::SRes, SystemParamItem},
     world::DeferredWorld,
 };
-use bevy_image::TextureAtlasLayout;
+use bevy_image::{Image, TextureAtlasLayout};
 use bevy_material::{
     descriptor::{BindGroupLayoutDescriptor, RenderPipelineDescriptor},
     specialize::SpecializedMeshPipelineError,
@@ -97,6 +97,7 @@ fn add_material<M>(
     >,
     texture_atlas_layouts: Res<Assets<TextureAtlasLayout>>,
     sprite_materials: Res<Assets<M>>,
+    mut image_events: MessageReader<AssetEvent<Image>>,
     mut cache: ResMut<SpriteMaterialCache<M>>,
     mut materials: ResMut<Assets<SpriteExt<M>>>,
     mut commands: Commands,
@@ -108,6 +109,10 @@ fn add_material<M>(
         super::evict_unused_materials(inner);
         !inner.is_empty()
     });
+    let modified_images = super::modified_images(&mut image_events);
+    for inner in cache.values() {
+        super::mark_materials_of_modified_images(inner, &modified_images, &mut materials);
+    }
 
     for (entity, sprite, anchor, sprite_material) in sprites {
         let Some(instance) = sprite_materials.get(&sprite_material.0) else {
@@ -624,6 +629,7 @@ mod tests {
 
         app.add_plugins(bevy_asset::AssetPlugin::default())
             .init_asset::<bevy_shader::Shader>()
+            .init_asset::<Image>()
             .add_plugins((
                 bevy_app::TaskPoolPlugin::default(),
                 bevy_mesh::MeshPlugin,

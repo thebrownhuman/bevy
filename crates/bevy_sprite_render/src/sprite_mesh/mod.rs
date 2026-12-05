@@ -1,10 +1,13 @@
 use alloc::sync::{Arc, Weak};
 
 use bevy_app::{Plugin, PostUpdate};
-use bevy_asset::{Asset, AssetEventSystems, AssetId, Assets, Handle, StrongHandle};
+use bevy_asset::{
+    Asset, AssetEvent, AssetEventSystems, AssetId, AssetMut, Assets, Handle, StrongHandle,
+};
 use bevy_color::ColorToComponents;
 use bevy_ecs::{
     entity::Entity,
+    message::MessageReader,
     query::{Added, Changed, Or},
     schedule::IntoScheduleConfigs,
     system::{Commands, Local, Query, Res, ResMut},
@@ -18,7 +21,7 @@ use bevy_mesh::{
 };
 use bevy_shape::Rectangle;
 
-use bevy_platform::collections::HashMap;
+use bevy_platform::collections::{HashMap, HashSet};
 use bevy_shader::load_shader_library;
 use bevy_sprite::{prelude::Sprite, Anchor, SpriteAlphaMode};
 
@@ -134,6 +137,44 @@ fn evict_unused_materials(cache: &mut SpriteMaterialCache) {
     });
 }
 
+/// Returns the images that were modified, from the image asset events.
+fn modified_images(image_events: &mut MessageReader<AssetEvent<Image>>) -> HashSet<AssetId<Image>> {
+    image_events
+        .read()
+        .filter_map(|event| match event {
+            AssetEvent::Modified { id } => Some(*id),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Marks the cached materials of sprites that use one of the `modified_images` as modified.
+///
+/// A prepared material keeps the texture view and size of its image from when it was prepared.
+/// A modified image can get a new texture (when its size or format changes), so the material has to
+/// be prepared again to show it.
+fn mark_materials_of_modified_images<M: Asset>(
+    cache: &SpriteMaterialCache,
+    modified_images: &HashSet<AssetId<Image>>,
+    materials: &mut Assets<M>,
+) {
+    if modified_images.is_empty() {
+        return;
+    }
+    for (key, bucket) in cache {
+        if !modified_images.contains(&key.image) {
+            continue;
+        }
+        for (_, handle) in bucket {
+            if let Some(handle) = handle.upgrade() {
+                materials
+                    .get_mut(&Handle::<M>::Strong(handle))
+                    .map(AssetMut::into_inner);
+            }
+        }
+    }
+}
+
 fn get_or_insert_material<M: Asset>(
     cache: &mut SpriteMaterialCache,
     sprite: &Sprite,
@@ -185,10 +226,16 @@ fn add_material(
         )>,
     >,
     texture_atlas_layouts: Res<Assets<TextureAtlasLayout>>,
+    mut image_events: MessageReader<AssetEvent<Image>>,
     mut cached_materials: Local<SpriteMaterialCache>,
     mut materials: ResMut<Assets<SpriteMeshMaterial>>,
 ) {
     evict_unused_materials(&mut cached_materials);
+    mark_materials_of_modified_images(
+        &cached_materials,
+        &modified_images(&mut image_events),
+        &mut materials,
+    );
 
     for (entity, sprite, anchor, count) in sprites {
         if count.is_some_and(|c| c.0 != 0) {
@@ -298,5 +345,72 @@ mod tests {
         let id2 = fx.get(Anchor::default(), &default).id();
         assert_ne!(id, id2);
         assert_eq!(fx.cache.values().map(Vec::len).sum::<usize>(), 1);
+    }
+
+    #[test]
+    fn modifying_an_image_marks_its_sprite_materials_modified() {
+        use bevy_app::App;
+        use bevy_asset::{AssetApp, AssetPlugin};
+        use bevy_ecs::message::Messages;
+
+        let mut app = App::new();
+        app.add_plugins(AssetPlugin::default())
+            .init_asset::<bevy_shader::Shader>()
+            .init_asset::<Image>()
+            .add_plugins((
+                bevy_app::TaskPoolPlugin::default(),
+                bevy_mesh::MeshPlugin,
+                bevy_image::TextureAtlasPlugin,
+                SpriteMeshPlugin,
+            ));
+
+        let mut images = app.world_mut().resource_mut::<Assets<Image>>();
+        let image = images.add(Image::default());
+        let other_image = images.add(Image::default());
+        let sprite = app
+            .world_mut()
+            .spawn(Sprite::from_image(image.clone()))
+            .id();
+        let other_sprite = app
+            .world_mut()
+            .spawn(Sprite::from_image(other_image.clone()))
+            .id();
+        app.update();
+
+        let material_of = |app: &App, entity: Entity| {
+            app.world()
+                .entity(entity)
+                .get::<MeshMaterial2d<SpriteMeshMaterial>>()
+                .unwrap()
+                .id()
+        };
+        let material = material_of(&app, sprite);
+        let other_material = material_of(&app, other_sprite);
+
+        // Replace the image in place, like `*images.get_mut(&handle).unwrap() = new_image`.
+        app.world_mut()
+            .resource_mut::<Messages<AssetEvent<SpriteMeshMaterial>>>()
+            .clear();
+        *app.world_mut()
+            .resource_mut::<Assets<Image>>()
+            .get_mut(&image)
+            .unwrap() = Image::default();
+        // The image event is sent at the end of this frame and read by the sprite systems in the next.
+        app.update();
+        app.update();
+
+        let messages = app
+            .world()
+            .resource::<Messages<AssetEvent<SpriteMeshMaterial>>>();
+        let modified: Vec<_> = messages
+            .get_cursor()
+            .read(messages)
+            .filter_map(|event| match event {
+                AssetEvent::Modified { id } => Some(*id),
+                _ => None,
+            })
+            .collect();
+        assert!(modified.contains(&material));
+        assert!(!modified.contains(&other_material));
     }
 }
