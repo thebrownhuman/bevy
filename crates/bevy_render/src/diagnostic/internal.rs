@@ -399,15 +399,7 @@ impl FrameData {
     }
 
     fn close_span(&mut self) -> &mut SpanRecord {
-        let thread_id = thread::current().id();
-
-        let iter = self.open_spans.iter();
-        let (index, _) = iter
-            .enumerate()
-            .rfind(|(_, v)| v.thread_id == thread_id)
-            .unwrap();
-
-        let span = self.open_spans.swap_remove(index);
+        let span = take_newest_span(&mut self.open_spans, thread::current().id());
         self.closed_spans.push(span);
         self.closed_spans.last_mut().unwrap()
     }
@@ -703,6 +695,20 @@ impl FrameData {
     }
 }
 
+/// Removes and returns the newest open span of the given thread.
+///
+/// Render threads share `open_spans`, so this must keep the order of every other thread's spans:
+/// each thread finds its innermost open span as its last one in the list.
+fn take_newest_span(open_spans: &mut Vec<SpanRecord>, thread_id: ThreadId) -> SpanRecord {
+    let (index, _) = open_spans
+        .iter()
+        .enumerate()
+        .rfind(|(_, v)| v.thread_id == thread_id)
+        .unwrap();
+
+    open_spans.remove(index)
+}
+
 /// Resource which stores render diagnostics of the most recent frame.
 #[derive(Debug, Default, Clone, Resource)]
 pub struct RenderDiagnostics(Vec<RenderDiagnostic>);
@@ -817,4 +823,39 @@ impl Pass for ComputePass<'_> {
 pub enum PassKind {
     Render,
     Compute,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn span(thread_id: ThreadId, name: usize) -> SpanRecord {
+        SpanRecord {
+            thread_id,
+            path_range: name..name + 1,
+            pass_kind: None,
+            begin_timestamp_index: None,
+            end_timestamp_index: None,
+            begin_instant: None,
+            end_instant: None,
+            pipeline_statistics_index: None,
+        }
+    }
+
+    #[test]
+    fn closing_a_span_keeps_other_threads_spans_in_order() {
+        let a = thread::current().id();
+        let b = thread::spawn(|| thread::current().id()).join().unwrap();
+
+        // Thread A has one open span. Thread B opened a pass span (1), and a span nested inside
+        // it (2).
+        let mut open_spans = vec![span(a, 0), span(b, 1), span(b, 2)];
+
+        assert_eq!(take_newest_span(&mut open_spans, a).path_range, 0..1);
+
+        // B must close its nested span before its pass span.
+        assert_eq!(take_newest_span(&mut open_spans, b).path_range, 2..3);
+        assert_eq!(take_newest_span(&mut open_spans, b).path_range, 1..2);
+        assert!(open_spans.is_empty());
+    }
 }
