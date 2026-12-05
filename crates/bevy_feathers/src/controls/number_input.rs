@@ -1077,35 +1077,14 @@ fn scrubber_on_drag_start(
         );
         drag.max_distance = 0.0;
         drag.value_offset = 0.0f64;
-        // Use various heuristics to determine drag speed based on which components are present.
-        // Drag speed is in display units per pixel.
-        let units = units_registry.resolve(units);
-        drag.drag_speed = if let Some(SoftLimit(nrange)) = soft_limit {
-            let (start, end) = match nrange {
-                NumericRange::F32(range) => (*range.start() as f64, *range.end() as f64),
-                NumericRange::F64(range) => (*range.start(), *range.end()),
-                NumericRange::I32(range) => (*range.start() as f64, *range.end() as f64),
-                NumericRange::I64(range) => (*range.start() as f64, *range.end() as f64),
-            };
-            (units.canonical_to_display(end) - units.canonical_to_display(start)) / slider_size
-        } else if let Some(NumberInputStep(step)) = step {
-            *step * BASE_DRAG_SPEED
-        } else if matches!(
-            input_value.format(),
-            NumericFormat::I32 | NumericFormat::I64
-        ) {
-            // Treat integers as having a step size of 1
-            BASE_DRAG_SPEED
-        } else if let Some(prec) = precision {
-            // Derive from precision
-            10.0_f64.powf(-(prec.0 as f64))
-        } else {
-            // No clues present, so we'll have to guess. Use an adaptive algorithm based on
-            // present value; this determines the nearest power of 10 to the current magnitude.
-            let m = units.canonical_to_display(input_value.as_f64()).abs();
-            let decade = if m >= 1.0 { m.log10().floor() } else { 0.0 };
-            BASE_DRAG_SPEED * 10f64.powf(decade)
-        };
+        drag.drag_speed = drag_speed(
+            units_registry.resolve(units),
+            *input_value,
+            soft_limit,
+            step,
+            precision,
+            slider_size,
+        );
 
         set_slidebar_styles(
             text_id,
@@ -1118,6 +1097,42 @@ fn scrubber_on_drag_start(
             &mut gradient,
             &mut commands,
         );
+    }
+}
+
+/// Use various heuristics to determine drag speed based on which components are present.
+/// Drag speed is in display units per pixel.
+fn drag_speed(
+    units: &dyn UnitsFormat,
+    value: NumericValue,
+    soft_limit: Option<&SoftLimit>,
+    step: Option<&NumberInputStep>,
+    precision: Option<&NumberInputPrecision>,
+    slider_size: f64,
+) -> f64 {
+    if let Some(SoftLimit(nrange)) = soft_limit {
+        let (start, end) = match nrange {
+            NumericRange::F32(range) => (*range.start() as f64, *range.end() as f64),
+            NumericRange::F64(range) => (*range.start(), *range.end()),
+            NumericRange::I32(range) => (*range.start() as f64, *range.end() as f64),
+            NumericRange::I64(range) => (*range.start() as f64, *range.end() as f64),
+        };
+        (units.canonical_to_display(end) - units.canonical_to_display(start)) / slider_size
+    } else if let Some(NumberInputStep(step)) = step {
+        // One step per pixel
+        *step
+    } else if matches!(value.format(), NumericFormat::I32 | NumericFormat::I64) {
+        // Treat integers as having a step size of 1
+        1.0
+    } else if let Some(prec) = precision {
+        // Derive from precision
+        10.0_f64.powf(-(prec.0 as f64))
+    } else {
+        // No clues present, so we'll have to guess. Use an adaptive algorithm based on
+        // present value; this determines the nearest power of 10 to the current magnitude.
+        let m = units.canonical_to_display(value.as_f64()).abs();
+        let decade = if m >= 1.0 { m.log10().floor() } else { 0.0 };
+        BASE_DRAG_SPEED * 10f64.powf(decade)
     }
 }
 
@@ -2632,6 +2647,44 @@ mod tests {
         assert_eq!(chevron(-1.3, 0.5, true, false), NumericValue::F64(-1.5));
         assert_eq!(chevron(0.15, 0.05, true, true), NumericValue::F64(0.2));
         assert_eq!(chevron(0.15, 0.05, true, false), NumericValue::F64(0.1));
+    }
+
+    #[test]
+    fn drag_moves_one_step_per_pixel() {
+        let speed = |value, step: Option<f64>| {
+            let step = step.map(NumberInputStep);
+            drag_speed(&Dimensionless, value, None, step.as_ref(), None, 200.0)
+        };
+        assert_eq!(speed(NumericValue::F64(1.0), Some(0.05)), 0.05);
+        assert_eq!(speed(NumericValue::F32(1.0), Some(5.0)), 5.0);
+        assert_eq!(speed(NumericValue::I32(1), Some(2.0)), 2.0);
+        assert_eq!(speed(NumericValue::I32(1), None), 1.0);
+
+        // A step snapped drag reaches the next multiple after one pixel.
+        let step = NumberInputStep(0.05);
+        let pixel = speed(NumericValue::F64(0.5), Some(0.05));
+        let value = dragged_value(
+            &Dimensionless,
+            NumericValue::F64(0.5),
+            pixel,
+            None,
+            Some(&step),
+            true,
+            None,
+        );
+        assert_eq!(value, NumericValue::F64(0.55));
+
+        // The soft limit still sets the speed when present.
+        let soft_limit = SoftLimit::f64(0.0..=100.0);
+        let speed = drag_speed(
+            &Dimensionless,
+            NumericValue::F64(1.0),
+            Some(&soft_limit),
+            Some(&step),
+            None,
+            200.0,
+        );
+        assert_eq!(speed, 0.5);
     }
 
     #[test]
